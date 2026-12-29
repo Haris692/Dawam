@@ -66,7 +66,7 @@ self.addEventListener("push", e => {
       } catch (_) {}
     }
 
-    if (!PUSH_MSGS[type] || type === "default") {
+    if (!customBody && (!PUSH_MSGS[type] || type === "default")) {
       try {
         const sub = await self.registration.pushManager.getSubscription();
         if (sub) {
