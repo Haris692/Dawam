@@ -25,6 +25,8 @@ function concat(...arrays) {
   return out;
 }
 
+import { RAPPELS } from './rappels.js';
+
 // ── VAPID ──────────────────────────────────────────────────────────────────
 async function importVapidPrivateKey(privB64, pubB64) {
   const priv = fromB64url(privB64);
@@ -148,11 +150,11 @@ async function encryptPayload(subscription, plaintext) {
 }
 
 // ── Envoi d'un push ────────────────────────────────────────────────────────
-async function sendPush(subscription, privKey, vapidPublicKey, vapidSubject, type, palier) {
+async function sendPush(subscription, privKey, vapidPublicKey, vapidSubject, type, palier, customMsg) {
   const jwt = await makeVapidJWT(subscription.endpoint, vapidSubject, privKey);
 
   if (type && subscription.keys?.p256dh && subscription.keys?.auth) {
-    const msg = getMsg(type, palier || subscription.palier || 1);
+    const msg = customMsg || getMsg(type, palier || subscription.palier || 1);
     const payload = JSON.stringify({ type, title: msg.title, body: msg.body });
     const body = await encryptPayload(subscription, payload);
     return fetch(subscription.endpoint, {
@@ -263,8 +265,21 @@ async function notifyApnsAdaptive(env) {
       const raw = await env.SUBSCRIPTIONS.get(name);
       if (!raw) return;
       const sub = JSON.parse(raw);
-      if (!sub.deviceToken || !sub.city) return;
-      const pt = await getPrayerTimes(sub.city, env);
+      if (!sub.deviceToken) return;
+      const pt = sub.city ? await getPrayerTimes(sub.city, env) : null;
+
+      // Rappel du jour à midi
+      const tz = pt?.timezone || DEFAULT_TZ;
+      if (isRappelTime(tz) && !(await hasSent(env, name, 'rappel'))) {
+        const msg = rappelDuJour(tz);
+        const res = await sendAPNs(sub.deviceToken, msg.title, msg.body, env);
+        if (res.status === 410 || res.status === 400) {
+          await env.SUBSCRIPTIONS.delete(name);
+          return;
+        }
+        await markSent(env, name, 'rappel');
+      }
+
       if (!pt) return;
       const types = typesForNow(pt.timings, pt.timezone, sub.prayers || []);
       if (!types.length) return;
@@ -393,6 +408,30 @@ function getMsg(type, palier) {
   return msgs[Math.min(getTier(palier) - 1, msgs.length - 1)];
 }
 
+// ── Rappel du jour (midi, heure locale) ───────────────────────────────────
+// Un verset ou un hadith par jour, le même pour tous le même jour.
+// Heure locale = fuseau de la ville de l'utilisateur, sinon Europe/Paris.
+const DEFAULT_TZ    = 'Europe/Paris';
+const RAPPEL_START  = 12 * 60; // 12h00
+const RAPPEL_WINDOW = 30;      // envoi entre 12h00 et 12h29 (crons toutes les 10 min)
+
+// Numéro du jour (depuis 1970) selon la date locale du fuseau
+function localDayNumber(timezone) {
+  const ymd = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const [y, m, d] = ymd.split('-').map(Number);
+  return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+}
+
+function rappelDuJour(timezone) {
+  const r = RAPPELS[localDayNumber(timezone) % RAPPELS.length];
+  return { title: 'Rappel du jour 🌿', body: `${r.texte}\n— ${r.source}` };
+}
+
+function isRappelTime(timezone) {
+  const now = localMinutes(timezone);
+  return now >= RAPPEL_START && now < RAPPEL_START + RAPPEL_WINDOW;
+}
+
 // ── Anti-doublon quotidien via KV ──────────────────────────────────────────
 function todayUTC() {
   const d = new Date();
@@ -428,7 +467,7 @@ async function notifyAll(env, type) {
     cursor = page.cursor;
     await Promise.allSettled(
       page.keys
-        .filter(k => !k.name.startsWith('sent:') && !k.name.startsWith('pt:') && !k.name.startsWith('pushlog:') && !k.name.startsWith('feedback:') && !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:'))
+        .filter(k => !k.name.startsWith('sent:') && !k.name.startsWith('pt:') && !k.name.startsWith('pushlog:') && !k.name.startsWith('feedback:') && !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:') && !k.name.startsWith('pending:'))
         .map(async ({ name }) => {
           const raw = await env.SUBSCRIPTIONS.get(name);
           if (!raw) return;
@@ -454,22 +493,36 @@ async function notifyAdaptive(env) {
     cursor = page.cursor;
     await Promise.allSettled(
       page.keys
-        .filter(k => !k.name.startsWith('sent:') && !k.name.startsWith('pt:') && !k.name.startsWith('pushlog:') && !k.name.startsWith('feedback:') && !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:'))
+        .filter(k => !k.name.startsWith('sent:') && !k.name.startsWith('pt:') && !k.name.startsWith('pushlog:') && !k.name.startsWith('feedback:') && !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:') && !k.name.startsWith('pending:'))
         .map(async ({ name }) => {
           const raw = await env.SUBSCRIPTIONS.get(name);
           if (!raw) return;
           const sub = JSON.parse(raw);
 
-          if (!sub.endpoint || !sub.city) return;
+          if (!sub.endpoint) return;
 
-          const pt = await getPrayerTimes(sub.city, env);
+          const pt = sub.city ? await getPrayerTimes(sub.city, env) : null;
+          const isApple = sub.endpoint.includes('apple.com');
+
+          // Rappel du jour à midi (même sans ville : fuseau par défaut)
+          const tz = pt?.timezone || DEFAULT_TZ;
+          if (isRappelTime(tz) && !(await hasSent(env, name, 'rappel'))) {
+            const msg = rappelDuJour(tz);
+            // iOS (Apple) reçoit un ping vide : le SW lira le texte via /notification-type
+            if (isApple) await env.SUBSCRIPTIONS.put(`pending:${name}`, JSON.stringify({ type: 'rappel', ...msg }), { expirationTtl: 1800 });
+            const res = await sendPush(sub, privKey, env.VAPID_PUBLIC_KEY, env.VAPID_SUBJECT, isApple ? null : 'rappel', sub.palier || 1, msg);
+            if (res.status === 410 || res.status === 404) {
+              await env.SUBSCRIPTIONS.delete(name);
+              return;
+            }
+            await markSent(env, name, 'rappel');
+          }
+
           if (!pt) return;
 
           // Prières choisies par l'utilisateur (ex: ["Fajr","Dhuhr","Maghrib"])
           const types = typesForNow(pt.timings, pt.timezone, sub.prayers || []);
           if (!types.length) return;
-
-          const isApple = sub.endpoint?.includes('apple.com');
 
           for (const type of types) {
             // Anti-doublon : une seule notif par prière par jour
@@ -689,7 +742,7 @@ export default {
       const subKeys = page.keys.filter(k =>
         !k.name.startsWith('sent:') && !k.name.startsWith('pt:') &&
         !k.name.startsWith('pushlog:') && !k.name.startsWith('feedback:') &&
-        !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:')
+        !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:') && !k.name.startsWith('pending:')
       );
 
       const privKey = await importVapidPrivateKey(env.VAPID_PRIVATE_KEY, env.VAPID_PUBLIC_KEY);
@@ -734,6 +787,11 @@ export default {
       const endpoint = new URL(request.url).searchParams.get('endpoint');
       if (!endpoint) return json({ type: 'default' });
       const id = await subId(endpoint);
+      const pending = await env.SUBSCRIPTIONS.get(`pending:${id}`);
+      if (pending) {
+        await env.SUBSCRIPTIONS.delete(`pending:${id}`);
+        return json(JSON.parse(pending));
+      }
       const raw = await env.SUBSCRIPTIONS.get(id);
       if (!raw) return json({ type: 'default' });
       const sub = JSON.parse(raw);
@@ -744,6 +802,12 @@ export default {
       const type = types[0] || 'default';
       const msg = type !== 'default' ? getMsg(type, sub.palier || 1) : null;
       return json({ type, city: sub.city, ...(msg ? { title: msg.title, body: msg.body } : {}) });
+    }
+
+    // Aperçu du rappel du jour : GET /rappel-du-jour?tz=Europe/Paris
+    if (pathname === '/rappel-du-jour' && request.method === 'GET') {
+      const tz = new URL(request.url).searchParams.get('tz') || DEFAULT_TZ;
+      try { return json(rappelDuJour(tz)); } catch (_) { return json({ error: 'invalid tz' }, 400); }
     }
 
     // Telemetrie SW : POST /push-log { type, rawText, hasData, ts }
@@ -775,7 +839,7 @@ export default {
       const subKeys = page.keys.filter(k =>
         !k.name.startsWith('sent:') && !k.name.startsWith('pt:') &&
         !k.name.startsWith('pushlog:') && !k.name.startsWith('feedback:') &&
-        !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:')
+        !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:') && !k.name.startsWith('pending:')
       );
       const results = await Promise.all(subKeys.map(async ({ name }) => {
         const raw = await env.SUBSCRIPTIONS.get(name);
@@ -804,7 +868,7 @@ export default {
       const subKeys = page.keys.filter(k =>
         !k.name.startsWith('sent:') && !k.name.startsWith('pt:') &&
         !k.name.startsWith('pushlog:') && !k.name.startsWith('feedback:') &&
-        !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:')
+        !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:') && !k.name.startsWith('pending:')
       );
 
       const privKey = await importVapidPrivateKey(env.VAPID_PRIVATE_KEY, env.VAPID_PUBLIC_KEY);
@@ -847,7 +911,7 @@ export default {
       const subKeys = page.keys.filter(k =>
         !k.name.startsWith('sent:') && !k.name.startsWith('pt:') &&
         !k.name.startsWith('pushlog:') && !k.name.startsWith('feedback:') &&
-        !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:')
+        !k.name.startsWith('stats:') && !k.name.startsWith('apns:') && !k.name.startsWith('presence:') && !k.name.startsWith('pending:')
       );
       const subs = await Promise.all(subKeys.map(async ({ name }) => {
         const raw = await env.SUBSCRIPTIONS.get(name);
@@ -1049,7 +1113,7 @@ export default {
   },
 
   // Crons :
-  //   */10 * * * *  → vérification adaptative (aube, journee, soir selon horaires de prière)
+  //   */10 * * * *  → vérification adaptative (prières choisies) + rappel du jour à midi local
   //   15 14 * * *   → rappel 16h15 Paris (UTC+2 été) — rappel quotidien actions
   async scheduled(event, env, ctx) {
     if (event.cron === '15 14 * * *') {

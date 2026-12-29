@@ -1,0 +1,43 @@
+name: Deploy push worker (Cloudflare)
+
+# Déploie push-worker/ sur Cloudflare quand il change sur main,
+# ou à la main depuis l'onglet Actions (« Run workflow »).
+# Secrets requis (Settings → Secrets and variables → Actions) :
+#   CLOUDFLARE_API_TOKEN   — jeton avec le modèle « Edit Cloudflare Workers »
+#   CLOUDFLARE_ACCOUNT_ID  — optionnel si le jeton n'a accès qu'à un compte
+# Les secrets du worker (VAPID, APNs…) restent ceux déjà enregistrés sur Cloudflare.
+
+on:
+  push:
+    branches: [main]
+    paths: ["push-worker/**"]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Cloudflare token
+        id: check
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::warning::Secret CLOUDFLARE_API_TOKEN absent — déploiement ignoré."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          node-version: 22
+
+      - name: Deploy
+        if: steps.check.outputs.skip != 'true'
+        working-directory: push-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx -y wrangler@4 deploy

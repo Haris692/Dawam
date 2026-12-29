@@ -66,7 +66,7 @@ self.addEventListener("push", e => {
     }
 
     // 2. Si pas de payload (iOS) ou type inconnu → demande au serveur selon heure + ville
-    if (!PUSH_MSGS[type] || type === "default") {
+    if (!customBody && (!PUSH_MSGS[type] || type === "default")) {
       try {
         const sub = await self.registration.pushManager.getSubscription();
         if (sub) {
